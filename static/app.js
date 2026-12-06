@@ -63,6 +63,8 @@ function updateView() {
   document.getElementById("hero-btn").textContent = canBook() ? "Book now" : "See availability";
   document.getElementById("services-title").textContent = canBook() ? "Choose a service" : "Our services";
   document.getElementById("slots-title").textContent = canBook() ? "Pick a day and time" : "Availability";
+  document.getElementById("services-hint").textContent =
+    canBook() ? "Tap a service to pick a time." : "Tap a service to see when it's free.";
 
   document.getElementById("login-hint").hidden = !!token;                 // "Log in to book" only for visitors
   document.getElementById("dash-link").hidden = !token || role !== "owner";   // owners get a Dashboard link
@@ -120,6 +122,7 @@ async function doLogin(email, password) {
     return "Network problem. Please try again.";
   }
   if (res.status === 401) return "Invalid email or password.";
+  if (res.status === 429) return "Too many attempts. Please wait 15 minutes and try again.";
   if (!res.ok) return "Something went wrong. Please try again.";
 
   const data = await res.json();
@@ -185,7 +188,7 @@ async function handleSignup(event) {
   } else if (res.status === 409) {
     setMsg("auth-msg", "That email is already registered. Try logging in.", "error");
   } else if (res.status === 422) {
-    setMsg("auth-msg", "Check your email address, and use a password with at least 8 characters.", "error");
+    setMsg("auth-msg", "Check your email address, and use a name and a password of 8 to 72 characters.", "error");
   } else {
     setMsg("auth-msg", "Something went wrong. Please try again.", "error");
   }
@@ -225,11 +228,23 @@ async function loadServices() {
     const card = el("button", "service");
     card.type = "button";
     card.setAttribute("aria-pressed", "false");
-    card.append(
+
+    // Photo on top (images/services/<name>.jpg), name and details underneath
+    const photo = el("span", "photo");
+    const img = document.createElement("img");
+    img.src = photoFor(s.name);
+    img.alt = "";                    // the name is written under the photo, so the picture is decorative
+    img.loading = "lazy";
+    img.onerror = () => img.remove();   // no photo file yet: the tinted box stays
+    photo.appendChild(img);
+
+    const info = el("span", "info");
+    info.append(
       el("span", "service-name", s.name),
-      el("span", "meta", `${s.duration_min} min`),
-      el("span", "meta", `£${Number(s.price).toFixed(2)}`)
+      el("span", "meta", `${s.duration_min} min, £${Number(s.price).toFixed(2)}`)
     );
+    card.append(photo, info);
+
     card.onclick = () => selectService(s.id, card);
     if (s.id === selectedService) {
       card.classList.add("selected");
@@ -237,12 +252,30 @@ async function loadServices() {
     }
     box.appendChild(card);
   }
-
-  // Start with the first service selected so the page never looks empty
-  if (!selectedService && services.length) selectService(services[0].id, box.firstChild);
+  // Nothing is selected at first: the booking section stays hidden until a service is tapped
 }
 
+// "Beard trim" -> "images/services/beard-trim.jpg". Name your photo files like the services.
+function photoFor(name) {
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  return `images/services/${slug}.jpg`;
+}
+
+// Tap a service to open the booking section for it. Tap the same one again to close it.
 function selectService(id, card) {
+  const bookCard = document.getElementById("book-card");
+  clearSelection();
+  setMsg("book-msg", "");
+
+  if (selectedService === id) {
+    selectedService = null;
+    slotsRequest++;                 // ignore any times still on their way
+    card.classList.remove("selected");
+    card.setAttribute("aria-pressed", "false");
+    bookCard.hidden = true;
+    return;
+  }
+
   selectedService = id;
   document.querySelectorAll(".service").forEach((c) => {
     c.classList.remove("selected");
@@ -250,9 +283,9 @@ function selectService(id, card) {
   });
   card.classList.add("selected");
   card.setAttribute("aria-pressed", "true");
-  clearSelection();
-  setMsg("book-msg", "");
+  bookCard.hidden = false;
   loadSlots();
+  scrollToId("book-card");
 }
 
 

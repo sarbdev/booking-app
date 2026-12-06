@@ -18,6 +18,8 @@ from fastapi.testclient import TestClient
 
 import main
 
+real_send_email = main.send_email   # keep the real one for the tests that check it directly
+
 load_dotenv()
 TEST_URL = os.environ.get("TEST_DATABASE_URL")
 DAY = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
@@ -35,7 +37,14 @@ def client(monkeypatch):
         conn.execute(f.read())
     conn.close()
     monkeypatch.setattr(main, "DATABASE_URL", TEST_URL)
-    return TestClient(main.app)
+
+    # Never send real emails from tests: collect them in a list instead
+    sent = []
+    monkeypatch.setattr(main, "send_email", lambda to, subject, body: sent.append((to, subject, body)))
+    main.login_failures.clear()   # every test starts with a clean login-attempt counter
+    test_client = TestClient(main.app)
+    test_client.sent = sent
+    return test_client
 
 
 # ---------- helpers ----------
@@ -290,3 +299,172 @@ def test_working_hours_list_delete_and_overlap(client):
     assert client.delete(f"/availability/{listed[0]['id']}", headers=owner).status_code == 200
     assert client.delete(f"/availability/{listed[0]['id']}", headers=owner).status_code == 404
     assert len(client.get("/availability", headers=owner).json()) == 2
+
+
+# ---------- emails ----------
+def test_booking_sends_confirmation_and_owner_notice(client):
+    owner = make_user(client, "Amy", "amy@mail.com", "owner")
+    sam = make_user(client, "Sam", "sam@mail.com", "customer")
+    open_shop(client, owner, 2)
+    sid = add_service(client, owner)
+    assert book(client, sam, sid, f"{next_weekday(2)} 11:00").status_code == 201
+
+    assert sorted(m[0] for m in client.sent) == ["amy@mail.com", "sam@mail.com"]
+    to_customer = next(m for m in client.sent if m[0] == "sam@mail.com")
+    assert "Hi Sam" in to_customer[2] and "Haircut" in to_customer[2]
+    to_owner = next(m for m in client.sent if m[0] == "amy@mail.com")
+    assert "Sam" in to_owner[1]
+
+
+def test_cancel_emails_go_to_the_other_side(client):
+    owner = make_user(client, "Amy", "amy@mail.com", "owner")
+    sam = make_user(client, "Sam", "sam@mail.com", "customer")
+    wed = next_weekday(2)
+    open_shop(client, owner, 2)
+    sid = add_service(client, owner)
+
+    # the customer cancels: only the owner is told
+    first = book(client, sam, sid, f"{wed} 11:00").json()["id"]
+    client.sent.clear()
+    assert client.patch(f"/bookings/{first}/cancel", headers=sam).status_code == 200
+    assert [m[0] for m in client.sent] == ["amy@mail.com"]
+
+    # the owner cancels: only the customer is told
+    second = book(client, sam, sid, f"{wed} 12:00").json()["id"]
+    client.sent.clear()
+    assert client.patch(f"/bookings/{second}/cancel", headers=owner).status_code == 200
+    assert [m[0] for m in client.sent] == ["sam@mail.com"]
+    assert "cancelled by the shop" in client.sent[0][2]
+
+
+def test_send_email_only_prints_without_keys(monkeypatch, capsys):
+    monkeypatch.delenv("BREVO_API_KEY", raising=False)
+    monkeypatch.delenv("EMAIL_FROM", raising=False)
+    real_send_email("a@b.com", "Hello", "Body text")
+    assert "[email not sent]" in capsys.readouterr().out
+
+
+class FakeResponse:
+    """Stands in for the object urllib returns, so no real network call happens."""
+    def __enter__(self): return self
+    def __exit__(self, *args): return False
+    def read(self): return b"{}"
+
+
+def test_send_email_posts_to_brevo(monkeypatch):
+    monkeypatch.setenv("BREVO_API_KEY", "test-key")
+    monkeypatch.setenv("EMAIL_FROM", "shop@example.com")
+    captured = {}
+
+    def fake_urlopen(request, timeout=None):
+        captured["request"] = request
+        return FakeResponse()
+
+    monkeypatch.setattr(main.urllib.request, "urlopen", fake_urlopen)
+    real_send_email("sam@mail.com", "Booking confirmed", "See you soon")
+
+    request = captured["request"]
+    assert request.full_url == "https://api.brevo.com/v3/smtp/email"
+    assert request.get_header("Api-key") == "test-key"
+    payload = __import__("json").loads(request.data)
+    assert payload["to"] == [{"email": "sam@mail.com"}]
+    assert payload["sender"]["email"] == "shop@example.com"
+    assert payload["subject"] == "Booking confirmed" and payload["textContent"] == "See you soon"
+
+
+def test_a_failed_email_never_raises(monkeypatch, capsys):
+    monkeypatch.setenv("BREVO_API_KEY", "test-key")
+    monkeypatch.setenv("EMAIL_FROM", "shop@example.com")
+
+    def broken_urlopen(request, timeout=None):
+        raise main.urllib.error.URLError("network down")
+
+    monkeypatch.setattr(main.urllib.request, "urlopen", broken_urlopen)
+    real_send_email("sam@mail.com", "Hello", "Body")   # must not raise
+    assert "[email failed]" in capsys.readouterr().out
+
+
+# ---------- security ----------
+def login(client, email, password):
+    return client.post("/login", json={"email": email, "password": password})
+
+
+def test_login_locks_after_five_wrong_passwords(client):
+    make_user(client, "Sam", "sam@mail.com", "customer")
+    for _ in range(5):
+        assert login(client, "sam@mail.com", "wrong-password").status_code == 401
+    # now even the CORRECT password is refused for a while
+    assert login(client, "sam@mail.com", "password123").status_code == 429
+    # other accounts are not affected
+    make_user(client, "Lee", "lee@mail.com", "customer")
+    assert login(client, "lee@mail.com", "password123").status_code == 200
+
+
+def test_correct_login_clears_the_failure_count(client):
+    make_user(client, "Sam", "sam@mail.com", "customer")
+    for _ in range(4):
+        login(client, "sam@mail.com", "wrong-password")
+    assert login(client, "sam@mail.com", "password123").status_code == 200
+    for _ in range(4):   # the counter started again from zero
+        assert login(client, "sam@mail.com", "wrong-password").status_code == 401
+
+
+def test_unknown_email_gets_the_same_error_as_a_wrong_password(client):
+    make_user(client, "Sam", "sam@mail.com", "customer")
+    wrong = login(client, "sam@mail.com", "wrong-password")
+    unknown = login(client, "nobody@mail.com", "wrong-password")
+    assert wrong.status_code == unknown.status_code == 401
+    assert wrong.json() == unknown.json()
+
+
+def test_very_long_passwords_do_not_crash_the_server(client):
+    long_password = "a" * 100
+    r = client.post("/register", json={
+        "name": "Sam", "email": "sam@mail.com", "password": long_password, "role": "customer"})
+    assert r.status_code == 422                      # refused politely, not a 500 crash
+    assert login(client, "sam@mail.com", long_password).status_code == 401
+
+
+def test_emails_are_not_case_sensitive(client):
+    client.post("/register", json={
+        "name": "Sam", "email": "Sam@Mail.com", "password": "password123", "role": "customer"})
+    assert login(client, "sam@mail.com", "password123").status_code == 200
+    again = client.post("/register", json={
+        "name": "Sam", "email": "SAM@mail.com", "password": "password123", "role": "customer"})
+    assert again.status_code == 409
+
+
+def test_blank_name_rejected(client):
+    r = client.post("/register", json={
+        "name": "   ", "email": "sam@mail.com", "password": "password123", "role": "customer"})
+    assert r.status_code == 422
+
+
+def test_deleted_or_demoted_users_lose_access_immediately(client):
+    owner = make_user(client, "Amy", "amy@mail.com", "owner")
+    sam = make_user(client, "Sam", "sam@mail.com", "customer")
+    assert client.get("/availability", headers=owner).status_code == 200
+    assert client.get("/bookings", headers=sam).status_code == 200
+
+    db = psycopg.connect(TEST_URL, autocommit=True)
+    db.execute("UPDATE users SET role = 'customer' WHERE email = 'amy@mail.com'")
+    db.execute("DELETE FROM users WHERE email = 'sam@mail.com'")
+    db.close()
+
+    # the old tokens are still validly signed, but the database says otherwise
+    assert client.get("/availability", headers=owner).status_code == 403
+    assert client.get("/bookings", headers=sam).status_code == 401
+
+
+def test_security_headers(client):
+    r = client.get("/services")
+    assert r.headers["x-content-type-options"] == "nosniff"
+    assert r.headers["x-frame-options"] == "DENY"
+    assert "strict-transport-security" not in r.headers      # plain http on your laptop
+
+    page = client.get("/app/")
+    assert "default-src 'self'" in page.headers["content-security-policy"]
+    assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
+
+    secure = client.get("/services", headers={"x-forwarded-proto": "https"})
+    assert "max-age=" in secure.headers["strict-transport-security"]

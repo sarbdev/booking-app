@@ -12,14 +12,25 @@ Sections:
   8. Email, home page redirect, static files
 
 Golden rule: the server enforces EVERY rule. The web page only decides what to show.
+
+Security in this file (search for these words to find them):
+  - passwords are hashed (bcrypt) and limited to 72 bytes
+  - login lock after 5 wrong tries, same timing for unknown emails
+  - every request re-checks the user in the database (deleted or demoted users lose access at once)
+  - security headers on every response, plus a content policy for the web pages
+  - the secret key must be long and random when deployed
+  - the /docs page is off unless ENABLE_DOCS=1
 """
 
 # ---------- 1. Setup ----------
+import json
 import os
-import smtplib
+import threading
+import time
+import urllib.error
+import urllib.request
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from email.message import EmailMessage
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -27,18 +38,27 @@ import bcrypt
 import jwt
 import psycopg
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from psycopg.rows import dict_row
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 load_dotenv()   # reads DATABASE_URL etc. from the .env file on your laptop
 DATABASE_URL = os.environ.get("DATABASE_URL")
-SECRET_KEY = os.environ.get("SECRET_KEY", "dev-only-change-me")
+SECRET_KEY = os.environ.get("SECRET_KEY", "dev-only-change-me-dev-only-change-me")
+IS_PRODUCTION = bool(os.environ.get("RENDER"))      # Render sets this on its servers
+DOCS_ON = os.environ.get("ENABLE_DOCS") == "1"      # the /docs page is for development only
+
+# Refuse to start live with a weak key: anyone who guesses it could forge logins
+if IS_PRODUCTION and (SECRET_KEY.startswith("dev-only") or len(SECRET_KEY) < 32):
+    raise RuntimeError("Set a long random SECRET_KEY (32+ characters) in the hosting settings")
+SHOP_NAME = os.environ.get("SHOP_NAME", "Shop name")                    # shown in emails
+SITE_URL = os.environ.get("SITE_URL", "http://127.0.0.1:8000")          # link inside emails
 
 DAY_ORDER = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]   # matches datetime.weekday()
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 TIME_FORMAT = "%Y-%m-%d %H:%M"
 SHOP_TZ = ZoneInfo("Europe/London")   # the shop's clock (the server itself runs on UTC)
 
@@ -46,6 +66,11 @@ SHOP_TZ = ZoneInfo("Europe/London")   # the shop's clock (the server itself runs
 def now_local():
     """The current time at the shop, as a plain datetime, to compare with booking times."""
     return datetime.now(SHOP_TZ).replace(tzinfo=None)
+
+
+def pretty_time(dt):
+    """datetime -> "Mon 7 Dec, 10:00" (used in emails)."""
+    return f"{DAY_ORDER[dt.weekday()]} {dt.day} {MONTHS[dt.month - 1]}, {dt:%H:%M}"
 
 
 def get_db():
@@ -75,20 +100,68 @@ async def lifespan(app):
 
 
 bearer = HTTPBearer()
-app = FastAPI(lifespan=lifespan)
+app = FastAPI(
+    lifespan=lifespan,
+    docs_url="/docs" if DOCS_ON else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if DOCS_ON else None,
+)
+
+# What the web pages are allowed to load: only our own files, plus Google Fonts.
+# 'unsafe-inline' for scripts is needed because the buttons use onclick="..." in the HTML.
+CONTENT_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' https://fonts.googleapis.com; "
+    "font-src https://fonts.gstatic.com; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    """Add protective headers to every response."""
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"        # browsers must not guess file types
+    response.headers["X-Frame-Options"] = "DENY"                  # nobody can embed the site in a frame
+    response.headers["Referrer-Policy"] = "same-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if request.headers.get("x-forwarded-proto") == "https":       # Render tells us the visitor used HTTPS
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
+    if request.url.path.startswith("/app"):
+        response.headers["Content-Security-Policy"] = CONTENT_POLICY
+    return response
 
 
 # ---------- 2. Request models (FastAPI checks incoming data against these) ----------
 class LoginRequest(BaseModel):
-    email: str
-    password: str
+    email: str = Field(max_length=254)
+    password: str = Field(max_length=1000)
 
 
 class RegisterRequest(BaseModel):
-    name: str
+    name: str = Field(min_length=1, max_length=80)
     email: EmailStr
     password: str = Field(min_length=8)
     role: Literal["customer", "owner"]
+
+    @field_validator("name")
+    @classmethod
+    def name_not_blank(cls, value):
+        value = value.strip()
+        if not value:
+            raise ValueError("Name can't be blank")
+        return value
+
+    @field_validator("password")
+    @classmethod
+    def password_fits_bcrypt(cls, value):
+        # bcrypt can only handle 72 bytes. Longer passwords used to crash the server.
+        if len(value.encode()) > 72:
+            raise ValueError("Password must be 72 bytes or fewer")
+        return value
 
 
 class ServiceRequest(BaseModel):
@@ -109,13 +182,45 @@ class AvailabilityRequest(BaseModel):
 
 
 # ---------- 3. Login and security helpers ----------
+FAIL_LIMIT = 5                 # wrong passwords allowed...
+FAIL_WINDOW = 15 * 60          # ...within this many seconds
+login_failures = {}            # email -> times of recent failures
+login_lock = threading.Lock()  # the server handles several requests at once, so guard the dict
+DUMMY_HASH = bcrypt.hashpw(b"not-a-real-password", bcrypt.gensalt())
+
+
+def too_many_failures(email_key: str) -> bool:
+    """True if this email has already failed FAIL_LIMIT times recently."""
+    now = time.monotonic()
+    with login_lock:
+        recent = [t for t in login_failures.get(email_key, []) if now - t < FAIL_WINDOW]
+        if recent:
+            login_failures[email_key] = recent
+        else:
+            login_failures.pop(email_key, None)
+        return len(recent) >= FAIL_LIMIT
+
+
+def record_failure(email_key: str):
+    with login_lock:
+        if len(login_failures) > 10000:   # never let this grow without limit
+            login_failures.clear()
+        login_failures.setdefault(email_key, []).append(time.monotonic())
+
+
 def get_current_user(creds: HTTPAuthorizationCredentials = Depends(bearer)):
-    """Reads the login token from the request. 401 if it is missing, fake or expired."""
+    """Reads the login token, then checks the user STILL exists and takes the role from the
+    database (not from the token). So a deleted or demoted user loses access immediately."""
     try:
         payload = jwt.decode(creds.credentials, SECRET_KEY, algorithms=["HS256"])
-    except jwt.PyJWTError:
+        user_id = int(payload["sub"])
+    except (jwt.PyJWTError, KeyError, ValueError):
         raise HTTPException(status_code=401, detail="Invalid or expired token")
-    return {"id": int(payload["sub"]), "role": payload["role"]}
+    with get_db() as conn:
+        row = conn.execute("SELECT id, role FROM users WHERE id = %s", (user_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    return {"id": row["id"], "role": row["role"]}
 
 
 def require_owner(user: dict):
@@ -146,7 +251,7 @@ def register(u: RegisterRequest):
             cur = conn.execute(
                 "INSERT INTO users (name, email, password_hash, role) "
                 "VALUES (%s, %s, %s, %s) RETURNING id",
-                (u.name, u.email, hashed, u.role),
+                (u.name, u.email.lower(), hashed, u.role),
             )
             new_id = cur.fetchone()["id"]
             conn.commit()
@@ -155,20 +260,34 @@ def register(u: RegisterRequest):
             if e.diag.constraint_name == "one_owner":
                 raise HTTPException(status_code=403, detail="Owner sign-up is closed")
             raise HTTPException(status_code=409, detail="Email already registered")
-    return {"id": new_id, "name": u.name, "email": u.email, "role": u.role}
+    return {"id": new_id, "name": u.name, "email": u.email.lower(), "role": u.role}
 
 
 @app.post("/login")
 def login(creds: LoginRequest):
+    email_key = creds.email.strip().lower()
+    if too_many_failures(email_key):
+        raise HTTPException(status_code=429, detail="Too many failed attempts. Try again in 15 minutes.")
+
     with get_db() as conn:
         user = conn.execute(
-            "SELECT id, name, password_hash, role FROM users WHERE email = %s",
-            (creds.email,),
+            "SELECT id, name, password_hash, role FROM users WHERE lower(email) = %s",
+            (email_key,),
         ).fetchone()
 
-    # Same error for "no such email" and "wrong password", so attackers can't tell which
-    if user is None or not bcrypt.checkpw(creds.password.encode(), user["password_hash"].encode()):
+    # Always run bcrypt, even for an unknown email, so the response time doesn't reveal
+    # which emails have accounts. Passwords over 72 bytes can never match anything.
+    password = creds.password.encode()
+    hash_to_check = user["password_hash"].encode() if user else DUMMY_HASH
+    password_ok = len(password) <= 72 and bcrypt.checkpw(password, hash_to_check)
+
+    # Same error for "no such email" and "wrong password"
+    if user is None or not password_ok:
+        record_failure(email_key)
         raise HTTPException(status_code=401, detail="Invalid email or password")
+
+    with login_lock:
+        login_failures.pop(email_key, None)   # a correct login clears the failures
 
     payload = {
         "sub": str(user["id"]),
@@ -355,7 +474,7 @@ def create_booking(b: BookingRequest, background: BackgroundTasks, user: dict = 
 
     with get_db() as conn:
         service = conn.execute(
-            "SELECT duration_min, owner_id FROM services WHERE id = %s", (b.service_id,)
+            "SELECT name, duration_min, owner_id FROM services WHERE id = %s", (b.service_id,)
         ).fetchone()
         if service is None:
             raise HTTPException(status_code=404, detail="Service not found")
@@ -397,9 +516,20 @@ def create_booking(b: BookingRequest, background: BackgroundTasks, user: dict = 
         )
         new_id = cur.fetchone()["id"]
         conn.commit()
-        email = conn.execute("SELECT email FROM users WHERE id = %s", (user["id"],)).fetchone()["email"]
+        customer = conn.execute("SELECT name, email FROM users WHERE id = %s", (user["id"],)).fetchone()
+        owner = conn.execute("SELECT email FROM users WHERE id = %s", (service["owner_id"],)).fetchone()
 
-    background.add_task(send_email, email, "Booking confirmed", f"Your booking is confirmed for {start_text}.")
+    # Emails go out after the response is sent, so the customer never waits for them
+    when = pretty_time(start)
+    background.add_task(
+        send_email, customer["email"], "Booking confirmed",
+        f"Hi {customer['name']},\n\nYou're booked in for {service['name']} on {when}.\n\n"
+        f"To see or cancel your bookings, log in at {SITE_URL}/app/\n\nSee you soon,\n{SHOP_NAME}",
+    )
+    background.add_task(
+        send_email, owner["email"], f"New booking: {customer['name']}, {when}",
+        f"{customer['name']} booked {service['name']} for {when}.",
+    )
     return {"id": new_id, "end_time": end_text}
 
 
@@ -427,12 +557,17 @@ def my_bookings(user: dict = Depends(get_current_user)):
 
 
 @app.patch("/bookings/{booking_id}/cancel")
-def cancel_booking(booking_id: int, user: dict = Depends(get_current_user)):
+def cancel_booking(booking_id: int, background: BackgroundTasks, user: dict = Depends(get_current_user)):
     """A customer can cancel their own booking. The shop owner can cancel bookings in their shop."""
     with get_db() as conn:
         booking = conn.execute(
-            "SELECT bookings.customer_id, bookings.status, services.owner_id "
-            "FROM bookings JOIN services ON bookings.service_id = services.id "
+            "SELECT bookings.customer_id, bookings.status, bookings.start_time, services.owner_id, "
+            "services.name AS service, customer.name AS customer_name, "
+            "customer.email AS customer_email, owner.email AS owner_email "
+            "FROM bookings "
+            "JOIN services ON bookings.service_id = services.id "
+            "JOIN users AS customer ON bookings.customer_id = customer.id "
+            "JOIN users AS owner ON services.owner_id = owner.id "
             "WHERE bookings.id = %s",
             (booking_id,),
         ).fetchone()
@@ -448,26 +583,58 @@ def cancel_booking(booking_id: int, user: dict = Depends(get_current_user)):
 
         conn.execute("UPDATE bookings SET status = 'cancelled' WHERE id = %s", (booking_id,))
         conn.commit()
+
+    # Tell the OTHER side: the customer if the shop cancelled, the owner if the customer did
+    when = pretty_time(datetime.strptime(booking["start_time"], TIME_FORMAT))
+    if is_the_shop_owner:
+        background.add_task(
+            send_email, booking["customer_email"], "Your booking was cancelled",
+            f"Hi {booking['customer_name']},\n\nSorry, your {booking['service']} booking on {when} "
+            f"was cancelled by the shop. You can book another time at {SITE_URL}/app/\n\n{SHOP_NAME}",
+        )
+    else:
+        background.add_task(
+            send_email, booking["owner_email"], f"Booking cancelled: {booking['customer_name']}, {when}",
+            f"{booking['customer_name']} cancelled their {booking['service']} booking for {when}.",
+        )
     return {"id": booking_id, "status": "cancelled"}
 
 
 # ---------- 8. Email, home page, static files ----------
 def send_email(to: str, subject: str, body: str):
-    """Without EMAIL_USER and EMAIL_PASSWORD it just prints the email (safe for development).
-    Render blocks SMTP, so this gets replaced with an HTTPS email service in a later step."""
-    sender = os.environ.get("EMAIL_USER")
-    password = os.environ.get("EMAIL_PASSWORD")
-    if not sender or not password:
+    """Send one plain-text email through Brevo's free HTTPS API.
+
+    Needs two environment variables: BREVO_API_KEY and EMAIL_FROM (an address you
+    verified in Brevo). Without them it just prints the email, which is what you
+    want on your laptop. It never raises an error: a failed email must never
+    break a booking, so problems are only printed to the log.
+    Brevo's API uses HTTPS (port 443), which Render allows. SMTP ports are blocked.
+    """
+    api_key = os.environ.get("BREVO_API_KEY")
+    sender = os.environ.get("EMAIL_FROM")
+    if not api_key or not sender:
         print(f"[email not sent] To: {to} | {subject}\n{body}")
         return
-    msg = EmailMessage()
-    msg["From"] = sender
-    msg["To"] = to
-    msg["Subject"] = subject
-    msg.set_content(body)
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-        server.login(sender, password)
-        server.send_message(msg)
+
+    payload = {
+        "sender": {"name": SHOP_NAME, "email": sender},
+        "to": [{"email": to}],
+        "subject": subject,
+        "textContent": body,
+    }
+    request = urllib.request.Request(
+        "https://api.brevo.com/v3/smtp/email",
+        data=json.dumps(payload).encode(),
+        headers={"api-key": api_key, "content-type": "application/json", "accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            response.read()
+    except urllib.error.HTTPError as e:
+        print(f"[email failed] To: {to} | {subject} | Brevo said {e.code}: {e.read()[:200]}")
+    except (urllib.error.URLError, TimeoutError) as e:
+        print(f"[email failed] To: {to} | {subject} | {e}")
 
 
 @app.get("/", include_in_schema=False)

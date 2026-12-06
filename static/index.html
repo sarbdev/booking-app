@@ -5,13 +5,18 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Book an appointment</title>
 
+  <!-- Tab icon. This one is a scissors emoji, so no file is needed.
+       To use your own picture instead, save it as images/favicon.png and use:
+       <link rel="icon" href="images/favicon.png"> -->
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%E2%9C%82%EF%B8%8F%3C/text%3E%3C/svg%3E">
+
   <!-- Two free Google fonts: Fraunces for headings, Inter for everything else -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Fraunces:wght@500&family=Inter:wght@400;500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="style.css">
 </head>
-<body>
+<body class="shop-bg">
 
   <!-- ============ Header ============
        Visitors see Log in / Sign up. Logged-in users see their name and Log out.
@@ -35,15 +40,22 @@
 
     <!-- ============ Hero ============ -->
     <section class="hero">
+      <!-- Header photo: save yours as static/images/hero.jpg (wide, about 1600 x 800 px).
+           If the file is missing, the image simply disappears (onerror).
+           The page background photo is images/background.jpg (set in style.css),
+           and each service photo is images/services/<service-name>.jpg (set in app.js). -->
+      <img class="hero-photo" src="images/hero.jpg" alt="Inside the barbershop"
+           width="1200" height="600" onerror="this.remove()">
       <h1>Fresh cuts, easy booking</h1>
       <p>See when we're free and book in a few taps.</p>
-      <button type="button" id="hero-btn" class="primary" onclick="scrollToId('book-card')">See availability</button>
+      <button type="button" id="hero-btn" class="primary" onclick="scrollToId('services-card')">See availability</button>
     </section>
 
     <!-- ============ Services ============
          The cards are filled in by loadServices() in app.js. -->
     <section class="card" id="services-card">
       <h2 id="services-title">Our services</h2>
+      <p id="services-hint" class="hint"></p>
       <div id="services" class="service-list"></div>
       <p id="services-msg" class="msg" role="status"></p>
     </section>
@@ -51,7 +63,8 @@
     <!-- ============ Day, time and confirm ============
          Visitors only see what is free or booked.
          Logged-in customers can pick a time and confirm. -->
-    <section class="card" id="book-card">
+    <!-- Hidden until a service is tapped. Tapping the same service again hides it. -->
+    <section class="card" id="book-card" hidden>
       <h2 id="slots-title">Availability</h2>
 
       <div id="days" class="days" role="group" aria-label="Day"></div>
@@ -134,7 +147,7 @@
         </div>
         <div class="field">
           <label for="su-password">Password (8+ characters)</label>
-          <input id="su-password" type="password" autocomplete="new-password" minlength="8" required>
+          <input id="su-password" type="password" autocomplete="new-password" minlength="8" maxlength="72" required>
         </div>
         <!-- Shown by app.js only while no owner exists yet (first owner only) -->
         <div class="field" id="su-role-field" hidden>
